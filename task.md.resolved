@@ -1,0 +1,10 @@
+# Phase 1 全面改修タスク
+
+- `[ ]` Parameters.jl: N_seg=10, 圧縮機PI gains追加
+- `[ ]` Components/pipe_2p.jl: Lumped-P用セグメント関数
+- `[ ]` Components/pipe_tl.jl: エネルギー保存修正
+- `[ ]` Components/controller.jl: 弁PI + 圧縮機PI制御
+- `[ ]` System.jl: Lumped-Pアーキテクチャ全面書き直し
+- `[ ]` HeatPumpModel.jl: エクスポート更新
+- `[ ]` scripts/run_simulation.jl: 新API対応
+- `[ ]` テスト実行・検証

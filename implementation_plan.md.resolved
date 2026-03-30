@@ -1,0 +1,224 @@
+# Phase 1 ヒートポンプシミュレーション — 全面改修計画
+
+## 概要
+
+現在のコードベースを精査した結果、**構造的には良好だが物理的に重大な問題が複数ある**ことが判明。
+これらを修正し、**1500秒シミュレーションで定常収束 → 川喜多実験データ6条件との比較検証**まで到達することを目標とする。
+
+---
+
+## 発見された問題と修正方針
+
+### 🔴 Critical: 物理モデルの根本的問題
+
+#### 1. 圧力方程式のアーキテクチャ — セグメント別 P → **熱交換器ごとの集中圧力 (Lumped P)**
+
+**現状**: 各セグメントに独立した圧力状態変数 `P_cond[1..N]`, `P_evap[1..N]` がある（合計 2N 個）。
+**問題**: 
+- 工藤モデルでは Pipe(2P) は熱交換器ごとに **1つの圧力** を持つ。Simscape のブロックは各 Pipe(2P) が内部的に1圧力ノード。
+- セグメント間の圧力伝播は音速スケールの超高速現象であり、ODE ステップ幅と矛盾する
+- 各セグメントに独立圧力を与えると、圧力波振動でソルバーが発散する
+
+**修正**: 
+- **凝縮器全体で P_cond（1変数）、蒸発器全体で P_evap（1変数）**
+- 圧力損失は `dP/dz × L_total` で集約し、圧力 ODE に摩擦項として反映
+- 状態変数: `P_cond, P_evap, u_cond[1..N], u_evap[1..N], T_TL_cond[1..N], T_TL_evap[1..N], int_err_SH`
+- **合計: 2 + 4N + 1 = 43 変数 (N=10)**
+
+#### 2. N_seg = 15 → **10** に修正
+
+DESIGN.md・工藤モデルとも N=10 が標準。15 は無根拠に増やされていた。
+
+#### 3. pipe_2p.jl: 摩擦損失の圧力方程式への加え方
+
+**現状**: `dP_dt -= ΔP_fric / τ_phase` — 摩擦損失を相変化時定数で割っている。物理的にナンセンス。
+**修正**: Lumped-P モデルでは、全セグメントの摩擦損失を合算し、質量保存方程式から dP/dt を導出。
+
+#### 4. pipe_tl.jl: エネルギー保存の二重計算
+
+**現状**: `q_conv`（NTU-ε法）と `q_cond`（熱伝導項）を加算している。これは物理的に二重カウント。
+**修正**: 
+- 壁面→熱媒の熱流量は `α_outer × S_H × (T_wall - T_TL)` のみ（壁面との対流熱伝達）
+- 移流項は `ṁ × cp × (T_in - T_TL)` 
+- `dT/dt = [α_outer × S_H × (T_wall - T_TL) + ṁ × cp × (T_in - T_TL)] / (M × cp)`
+
+#### 5. 壁面温度 T_wall の計算
+
+**現状**: `T_wall = (T_ref + T_TL) / 2` — 単純平均。
+**修正**: 管壁熱抵抗を含む適切な壁温計算:
+```
+T_wall = (α_inner × T_ref + α_outer × T_TL) / (α_inner + α_outer)
+```
+（管壁の log 抵抗を含めるとより正確だが、まず上記で十分）
+
+### 🟡 Important: PI 制御の実装
+
+#### 6. PI 制御器の完全実装
+
+**現状**: P 制御のみ（System.jl で gain_p を使用、controller.jl の `pi_control_valve` は定義されているが使われていない）
+**修正**: 
+- 積分項の状態変数 `int_err_SH` を ODE に組み込み（既に存在）
+- System.jl で `pi_control_valve()` を呼び出すように変更
+- Anti-windup（積分飽和防止）を追加
+
+### 🟡 Important: 圧縮機 PI 制御
+
+#### 8. 圧縮機回転数の PI 制御
+
+**現状**: 実験条件の `f_comp` を固定値として使用。
+**修正**:
+- 凝縮器の暖房能力 Q_cond が目標値 Q_target になるように、圧縮機周波数を PI 制御
+- 状態変数に `f_comp`（現在の圧縮機周波数）と `int_err_Q`（能力誤差の積分）を追加
+- `df_comp/dt = Kp_comp × dQ_err/dt + Ki_comp × Q_err`（速度形 PI）
+- 周波数のクランプ: `f_min=20 Hz` ～ `f_max=120 Hz`
+- Anti-windup: 飽和時に積分項を凍結
+
+### 🟢 Minor: コード品質
+
+#### 9. 質量流量の取り扱い
+
+**現状**: `ṁ = (ṁ_comp + ṁ_valve) / 2` — 平均化。
+**修正**: 
+- Lumped-P モデルでは、圧縮機流量と弁流量の差がそのまま `dP/dt` の駆動力
+- `dP_cond/dt ∝ (ṁ_comp_out - ṁ_valve_in)` — 圧縮機から凝縮器に入る流量と弁から出る流量の差
+- `dP_evap/dt ∝ (ṁ_valve_out - ṁ_comp_in)` — 弁から蒸発器に入る流量と圧縮機が吸い込む流量の差
+
+---
+
+## 修正ファイル一覧
+
+### [MODIFY] [Parameters.jl](file:///g:/%E3%83%9E%E3%82%A4%E3%83%89%E3%83%A9%E3%82%A4%E3%83%96/KU%20LAB/simulation%20model/Julia_models/phase1_r32_straight/src/Parameters.jl)
+- `N_seg = 15` → `10` 
+
+### [MODIFY] [pipe_2p.jl](file:///g:/%E3%83%9E%E3%82%A4%E3%83%89%E3%83%A9%E3%82%A4%E3%83%96/KU%20LAB/simulation%20model/Julia_models/phase1_r32_straight/src/Components/pipe_2p.jl)
+- Lumped-P 用に書き直し: 各セグメントは `du/dt` のみ計算
+- `compute_segment_friction_dP()`: 各セグメントの摩擦損失 ΔP を返す
+- 壁温計算の修正（熱伝達率加重平均）
+- 摩擦損失を圧力 ODE に物理的に統合（式(2.20)の運動量保存に基づく）
+
+### [MODIFY] [pipe_tl.jl](file:///g:/%E3%83%9E%E3%82%A4%E3%83%89%E3%83%A9%E3%82%A4%E3%83%96/KU%20LAB/simulation%20model/Julia_models/phase1_r32_straight/src/Components/pipe_tl.jl)
+- エネルギー保存の二重計算修正
+- 簡素化: `dT/dt = [q_wall + q_advection] / (M × cp)`
+
+### [MODIFY] [controller.jl](file:///g:/%E3%83%9E%E3%82%A4%E3%83%89%E3%83%A9%E3%82%A4%E3%83%96/KU%20LAB/simulation%20model/Julia_models/phase1_r32_straight/src/Components/controller.jl)
+- Anti-windup 付き PI 制御: 膨張弁（過熱度制御）＋ 圧縮機（能力制御）の両方を実装
+
+### [MODIFY] [System.jl](file:///g:/%E3%83%9E%E3%82%A4%E3%83%89%E3%83%A9%E3%82%A4%E3%83%96/KU%20LAB/simulation%20model/Julia_models/phase1_r32_straight/src/System.jl)
+- **全面書き直し**: Lumped-P アーキテクチャ
+  - StateIndices: `P_cond(1), P_evap(1), u_cond[1..N], u_evap[1..N], T_TL_cond[1..N], T_TL_evap[1..N], int_err_SH(1)`
+  - `heatpump_ode!()`: 質量保存から dP_cond/dt, dP_evap/dt を導出
+  - PI 制御器の統合
+
+### [MODIFY] [HeatPumpModel.jl](file:///g:/%E3%83%9E%E3%82%A4%E3%83%89%E3%83%A9%E3%82%A4%E3%83%96/KU%20LAB/simulation%20model/Julia_models/phase1_r32_straight/src/HeatPumpModel.jl)
+- エクスポートの更新
+
+### [MODIFY] [run_simulation.jl](file:///g:/%E3%83%9E%E3%82%A4%E3%83%89%E3%83%A9%E3%82%A4%E3%83%96/KU%20LAB/simulation%20model/Julia_models/phase1_r32_straight/scripts/run_simulation.jl)
+- 新 API に合わせた更新
+
+---
+
+## 新しい状態変数の構成 (N=10, 合計 46 変数)
+
+| インデックス | 変数 | 個数 | 説明 |
+|:-:|---|:-:|---|
+| 1 | `P_cond` | 1 | 凝縮器集中圧力 [Pa] |
+| 2 | `P_evap` | 1 | 蒸発器集中圧力 [Pa] |
+| 3-12 | `u_cond[1..10]` | 10 | 凝縮器冷媒比内部エネルギー [J/kg] |
+| 13-22 | `u_evap[1..10]` | 10 | 蒸発器冷媒比内部エネルギー [J/kg] |
+| 23-32 | `T_TL_cond[1..10]` | 10 | 凝縮器熱媒温度 [K] |
+| 33-42 | `T_TL_evap[1..10]` | 10 | 蒸発器熱媒温度 [K] |
+| 43 | `int_err_SH` | 1 | 膨張弁 PI 制御：過熱度積分誤差 [K·s] |
+| 44 | `f_comp` | 1 | 圧縮機周波数 [Hz] |
+| 45 | `int_err_Q` | 1 | 圧縮機 PI 制御：能力積分誤差 [kW·s] |
+| 46 | `T_wall_avg` | 1 | （予備：将来の管壁熱容量用） |
+
+## Lumped-P の物理モデル
+
+### 凝縮器圧力 dP_cond/dt
+
+```
+V_total_cond = Σ V_i (全セグメント体積)
+
+全セグメントで:
+  Σ (∂ρ/∂P|_u × V_i) × dP/dt + Σ (∂ρ/∂u|_P × V_i × du_i/dt) = ṁ_in_cond - ṁ_out_cond
+
+ṁ_in_cond = ṁ_comp (圧縮機吐出)
+ṁ_out_cond = ṁ_valve (膨張弁入口)
+
+dP_cond/dt = [ṁ_comp - ṁ_valve - Σ(∂ρ/∂u|_P × V_i × du_i/dt)] / Σ(∂ρ/∂P|_u × V_i)
+```
+
+### 蒸発器圧力 dP_evap/dt
+
+```
+同様に:
+dP_evap/dt = [ṁ_valve - ṁ_comp - Σ(∂ρ/∂u|_P × V_i × du_i/dt) - ΔP_fric_evap/V_total × Σ(∂ρ/∂P|_u × V_i)] 
+             / Σ(∂ρ/∂P|_u × V_i)
+```
+
+### 摩擦損失の圧力 ODE への統合
+
+```
+式(2.20)の運動量保存に基づき、摩擦損失を質量保存方程式内で圧力補正として扱う:
+
+凝縮器: P_in = P_cond + ΔP_fric_cond/2,  P_out = P_cond - ΔP_fric_cond/2
+  → 入口圧力（圧縮機吐出側）と出口圧力（弁入口側）に圧力勾配を反映
+  → ΔP_fric_cond = Σ(dPdz_i × L_seg)  全セグメントの摩擦損失合計
+
+蒸発器: 同様
+  → ΔP_fric_evap = Σ(dPdz_i × L_seg)
+```
+
+### セグメント内部エネルギー du_i/dt
+
+```
+M_i × du_i/dt = ṁ × (h_in_i - h_i) + q_H_i
+h_i: セグメント平均エンタルピー（出口エンタルピーとして使用）
+q_H_i = α_inner × S_surf × (T_wall_i - T_ref_i)
+
+壁温 T_wall_i = (α_inner × T_ref_i + (1/R_wall + α_outer) × T_TL_i) / (α_inner + 1/R_wall + α_outer)
+  ≈ (α_inner × T_ref_i + α_outer × T_TL_i) / (α_inner + α_outer)  [薄壁近似]
+```
+
+### セグメント熱媒温度 dT_TL_i/dt
+
+```
+M_TL_i × cp × dT_TL_i/dt = α_outer × S_H × (T_wall_i - T_TL_i) + ṁ_TL × cp × (T_in_TL_i - T_TL_i)
+```
+
+### 圧縮機周波数 df_comp/dt（PI 制御）
+
+```
+Q_err = Q_target - Q_cond_actual  [kW]
+
+df_comp/dt = Kp_comp × dQ_err/dt + Ki_comp × Q_err
+
+実装上は:
+  d(int_err_Q)/dt = Q_err                    （積分項の状態変数）
+  f_comp_raw = f_comp_init + Kp_comp × Q_err + Ki_comp × int_err_Q
+  f_comp = clamp(f_comp_raw, 20.0, 120.0)    （周波数制限）
+  Anti-windup: f_comp が飽和したら d(int_err_Q)/dt = 0
+```
+
+---
+
+## 検証計画
+
+### 自動テスト
+1. `julia --project=. scripts/run_simulation.jl 3` — 条件3 (Q=1.8kW) で 1500 秒シミュレーション
+2. 定常収束の確認: 最終 100 秒の圧力変動が < 1%
+3. 川喜多実験データとの比較: P_cond, P_evap, 吐出温度, COP
+
+### 手動検証
+- 6 条件すべてで実行し、誤差評価表を作成
+
+---
+
+## Open Questions
+
+> [!NOTE]
+> ユーザーフィードバック反映済み:
+> - ✅ 圧縮機はPI制御で回転数調整（固定回転数ではない）
+> - ✅ 摩擦損失は圧力ODEに物理的に含める（後処理ではない）
+
+特に残りの open question はありません。承認いただければ実装を開始します。
